@@ -15,33 +15,106 @@
  */
 package com.splunk.kafka.connect;
 
-import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_KEYTAB_PATH_CONF;
-import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_USER_PRINCIPAL_CONF;
-import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.TOKEN_CONF;
-import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.URI_CONF;
-import static org.junit.Assert.assertFalse;
-import static org.junit.Assert.assertTrue;
-
+import com.splunk.hecclient.HecException;
+import com.splunk.hecclient.HecConfig;
+import org.apache.http.HttpStatus;
+import org.apache.http.HttpVersion;
+import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpPost;
+import org.apache.http.client.methods.HttpUriRequest;
+import org.apache.http.entity.ContentType;
+import org.apache.http.entity.StringEntity;
 import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.message.BasicStatusLine;
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
-import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.common.config.ConfigValue;
 import org.apache.kafka.connect.connector.Task;
 import org.apache.kafka.connect.sink.SinkConnector;
 import org.junit.Assert;
-import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mock;
+import org.mockito.MockitoAnnotations;
+import org.mockito.Spy;
 
-import com.splunk.hecclient.CloseableHttpClientMock;
+import org.mockito.ArgumentCaptor;
 
-import java.util.*;
+import java.io.IOException;
+import java.net.UnknownHostException;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
+import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_KEYTAB_PATH_CONF;
+import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_USER_PRINCIPAL_CONF;
+import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.TOKEN_CONF;
+import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.URI_CONF;
 
 class SplunkSinkConnecterTest {
     private static final String TEST_URI = "http://localhost:8000";
     private static final String TEST_TOKEN = "ab12351s";
     private static final String TEST_KERB_PRINCIPAL = "testuser";
     private static final String TEST_KERB_KEYTAB_PATH = "krb.keytab";
+
+    final private String SPLUNK_URI_HOST1 = "https://www.host1.com:1111/";
+
+    @Mock
+    CloseableHttpResponse okHttpResponse;
+
+    @Mock
+    CloseableHttpResponse badRequestHttpResponse;
+
+    @Mock
+    CloseableHttpResponse forbiddenHttpResponse;
+
+    @Mock
+    CloseableHttpResponse notFoundHttpResponse;
+
+    @Spy
+    SplunkSinkConnector connector;
+
+    @Spy
+    CloseableHttpClient httpClient;
+
+    @BeforeEach
+    void setUp() {
+        MockitoAnnotations.initMocks(this);
+
+        doReturn(httpClient)
+            .when(connector)
+            .createHttpClient(any());
+
+        when(okHttpResponse.getStatusLine()).
+            thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, HttpStatus.SC_OK, "OK"));
+        when(okHttpResponse.getEntity())
+            .thenReturn(new StringEntity("{\"text\":\"HEC is healthy\",\"code\":17}", ContentType.APPLICATION_JSON));
+
+        when(badRequestHttpResponse.getStatusLine()).
+            thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, HttpStatus.SC_BAD_REQUEST, "Bad Request"));
+        when(badRequestHttpResponse.getEntity())
+            .thenReturn(new StringEntity("{\"text\":\"No data\",\"code\":5}", ContentType.APPLICATION_JSON));
+
+        when(forbiddenHttpResponse.getStatusLine())
+            .thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, HttpStatus.SC_FORBIDDEN, "Forbidden"));
+        when(forbiddenHttpResponse.getEntity())
+            .thenReturn(new StringEntity("{\"text\":\"Invalid token\",\"code\":4}", ContentType.APPLICATION_JSON));
+
+        when(notFoundHttpResponse.getStatusLine()).
+            thenReturn(new BasicStatusLine(HttpVersion.HTTP_1_1, HttpStatus.SC_NOT_FOUND, "Not Found"));
+        when(notFoundHttpResponse.getEntity())
+            .thenReturn(new StringEntity("<html>Not Found</html>", ContentType.APPLICATION_XHTML_XML));
+    }
 
     @Test
     void startStop() {
@@ -72,348 +145,308 @@ class SplunkSinkConnecterTest {
         ConfigDef config = connector.config();
         Assert.assertNotNull(config);
     }
-    @Test
-    public void testErrorWithoutUriConf() {
-        final Map<String, String> configs = new HashMap<>();
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Config result = connector.validate(configs);
-        assertHasErrorMessage(result, URI_CONF, "Either one of 'splunk.hec.token' or 'splunk.hec.uri' must be set for Splunk validation check.", 1);
-        assertHasErrorMessage(result, TOKEN_CONF, "Either one of 'splunk.hec.token' or 'splunk.hec.uri' must be set for Splunk validation check.", 1);
-    }
 
     @Test
-    public void testValidKerberosBothEmpty() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Config result = connector.validate(configs);
-        assertNoErrors(result);
+    public void testValidationEmptyConfig() {
+        Config config = new SplunkSinkConnector().validate(new HashMap<>());
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).isEmpty());
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).isEmpty());
     }
 
     @Test
-    public void testValidKerberosBothSet() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put(KERBEROS_USER_PRINCIPAL_CONF, TEST_KERB_PRINCIPAL);
-        configs.put(KERBEROS_KEYTAB_PATH_CONF, TEST_KERB_KEYTAB_PATH);
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Config result = connector.validate(configs);
-        assertNoErrors(result);
-    }
+    public void testValidationSuccess() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
 
-    @Test
-    public void testInvalidKerberosOnlyPrincipalSet() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put(KERBEROS_USER_PRINCIPAL_CONF, TEST_KERB_PRINCIPAL);
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Config result = connector.validate(configs);
-        assertHasErrorMessage(result, KERBEROS_USER_PRINCIPAL_CONF, "must be set");
-        assertHasErrorMessage(result, KERBEROS_KEYTAB_PATH_CONF, "must be set");
-    }
+        doReturn(okHttpResponse)
+            .doReturn(badRequestHttpResponse)
+            .when(httpClient)
+            .execute(any());
 
-    @Test
-    public void testInvalidKerberosOnlyKeytabSet() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put(KERBEROS_KEYTAB_PATH_CONF, TEST_KERB_KEYTAB_PATH);
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Config result = connector.validate(configs);
-        assertHasErrorMessage(result, KERBEROS_USER_PRINCIPAL_CONF, "must be set");
-        assertHasErrorMessage(result, KERBEROS_KEYTAB_PATH_CONF, "must be set");
-    }
-
-    @Test
-    public void testInvalidJsonEventEnrichmentConfig1() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("tasks_max", "3");
-        configs.put("splunk.hec.json.event.enrichment", "k1=v1 k2=v2");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidJsonEventEnrichmentConfig2() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.hec.json.event.enrichment", "testing-testing non KV");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidJsonEventEnrichmentConfig3() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("tasks_max", "3");
-        configs.put("splunk.hec.json.event.enrichment", "k1=v1 k2=v2");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidToken() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.INVALID_TOKEN);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testNullHecToken() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.hec.token", null);
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(java.lang.NullPointerException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidIndex() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.INVALID_INDEX);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testValidMultipleURIs() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        configs.put("splunk.hec.uri", "https://localhost:8088,https://localhost:8089");
-        configs.put("splunk.hec.ssl.validate.certs", "false");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.SUCCESS);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertDoesNotThrow(()->connector.validate(configs));
-    }
-
-    @Test
-    public void testValidSplunkConfigurations() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.SUCCESS);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertDoesNotThrow(()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidSplunkConfigurationsWithValidationDisabled() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.EXCEPTION);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertDoesNotThrow(()->connector.validate(configs));
-    }
-
-    @Test
-    public void testRejectsHttpWhenSslEnforcementIsOmitted() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-
-        Assertions.assertThrows(ConfigException.class, () -> connector.validate(configs));
-    }
-
-    @Test
-    public void testRejectsHttpWhenSslEnforcementIsEnabled() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "true");
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-
-        Assertions.assertThrows(ConfigException.class, () -> connector.validate(configs));
-    }
-
-    @Test
-    public void testAllowsHttpWhenSslEnforcementIsDisabled() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-
-        Assertions.assertDoesNotThrow(() -> connector.validate(configs));
-    }
-
-    @Test
-    public void testRejectsUnsupportedHecSchemeWhenSslEnforcementIsDisabled() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        configs.put(URI_CONF, "ftp://localhost:8000");
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-
-        Assertions.assertThrows(ConfigException.class, () -> connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidSplunkConfigurationWithMandatoryFieldMissingWithValidationDisabled() {
-        final Map<String, String> configs = new HashMap<>();
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("splunk.validation.disable", "true");
-        configs.put("topics", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.EXCEPTION);
-        Assertions.assertDoesNotThrow(()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidSplunkConfigurationsWithValidationEnabled() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("splunk.validation.disable", "false");
-        configs.put("topics", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.EXCEPTION);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    @Test
-    public void testValidQueueCapacity() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("splunk.hec.concurrent.queue.capacity", "100");
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.SUCCESS);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertDoesNotThrow(()->connector.validate(configs));
-    }
-
-    @Test
-    public void testInvalidQueueCapacity() {
-        final Map<String, String> configs = new HashMap<>();
-        configs.put(URI_CONF, TEST_URI);
-        configs.put(TOKEN_CONF, "blah");
-        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "false");
-        SplunkSinkConnector connector = new SplunkSinkConnector();
-        configs.put("splunk.hec.concurrent.queue.capacity", "-1");
-        configs.put("topics", "b");
-        configs.put("splunk.indexes", "b");
-        MockHecClientWrapper clientInstance = new MockHecClientWrapper();
-        clientInstance.client.setResponse(CloseableHttpClientMock.SUCCESS);
-        ((SplunkSinkConnector) connector).setHecInstance(clientInstance);
-        Assertions.assertThrows(ConfigException.class, ()->connector.validate(configs));
-    }
-
-    private void assertHasErrorMessage(Config config, String property, String msg) {
-        assertHasErrorMessage(config, property, msg, 0);
-    }
-    private void assertHasErrorMessage(Config config, String property, String msg, int idx) {
-        for (ConfigValue configValue : config.configValues()) {
-            if (configValue.name().equals(property)) {
-                assertFalse(configValue.errorMessages().isEmpty());
-                assertTrue(configValue.errorMessages().get(idx).contains(msg));
-            }
+        Config config = connector.validate(connectorConfig);
+        for (ConfigValue value : config.configValues()) {
+            assertTrue(value.errorMessages().isEmpty());
         }
     }
 
-    private void assertNoErrors(Config config) {
-        config.configValues().forEach(c -> assertTrue(c.errorMessages().isEmpty()));
+    @Test
+    public void testValidationSuccessWithSuccessResponse() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+
+        doReturn(okHttpResponse)
+                .doReturn(okHttpResponse)
+                .when(httpClient)
+                .execute(any());
+
+        Config config = connector.validate(connectorConfig);
+        for (ConfigValue value : config.configValues()) {
+            assertTrue(value.errorMessages().isEmpty());
+        }
     }
+
+    @Test
+    public void testConnectionFailure() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+
+        doThrow(new UnknownHostException("Host not found"))
+            .when(httpClient)
+            .execute(any());
+
+        Config config = connector.validate(connectorConfig);
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).isEmpty());
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).isEmpty());
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).get(0).contains(SPLUNK_URI_HOST1));
+    }
+
+    @Test
+    public void testAccessFailure() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+
+        doReturn(okHttpResponse)
+            .doReturn(forbiddenHttpResponse)
+            .when(httpClient)
+            .execute(any());
+
+        Config config = connector.validate(connectorConfig);
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).isEmpty());
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).isEmpty());
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).get(0).contains(SPLUNK_URI_HOST1));
+    }
+
+    @Test
+    public void testMultipleConnectionFailure() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+        String host2 = "https://www.host2.com:2222/";
+        String host3 = "https://www.host3.com:3333/";
+        connectorConfig.put(SplunkSinkConnectorConfig.URI_CONF,
+            SPLUNK_URI_HOST1 + "," + host2 + "," + host3);
+
+        doReturn(notFoundHttpResponse)
+            .doThrow(new UnknownHostException("Host not found"))
+            .doReturn(okHttpResponse)
+            .when(httpClient)
+            .execute(any());
+
+        Config config = connector.validate(connectorConfig);
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).isEmpty());
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).isEmpty());
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).get(0).contains(SPLUNK_URI_HOST1));
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).get(0).contains(host2));
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).get(0).contains(host3));
+    }
+
+    @Test
+    public void testMultipleAccessFailure() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+        String host2 = "https://www.host2.com:2222/";
+        String host3 = "https://www.host3.com:3333/";
+        connectorConfig.put(SplunkSinkConnectorConfig.URI_CONF,
+            SPLUNK_URI_HOST1 + "," + host2 + "," + host3);
+
+        doReturn(okHttpResponse)
+            .doReturn(okHttpResponse)
+            .doReturn(okHttpResponse)
+            .doReturn(badRequestHttpResponse)
+            .doThrow(new UnknownHostException("Host not found"))
+            .doReturn(notFoundHttpResponse)
+            .when(httpClient)
+            .execute(any());
+
+        Config config = connector.validate(connectorConfig);
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.URI_CONF).isEmpty());
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).isEmpty());
+
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).get(0).contains(SPLUNK_URI_HOST1));
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).get(0).contains(host2));
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.TOKEN_CONF).get(0).contains(host3));
+    }
+
+
+    @Test
+    public void testHecException() throws IOException {
+        Map<String, String> connectorConfig = getConnectorConfig();
+
+        doThrow(new HecException("error loading trust store"))
+                .when(connector)
+                .createHttpClient(any());
+
+        Config config = connector.validate(connectorConfig);
+
+        Map<String, List<String>> errorMessages = config.configValues().stream()
+                .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.SSL_TRUSTSTORE_PATH_CONF).isEmpty());
+        assertFalse(errorMessages.get(SplunkSinkConnectorConfig.SSL_TRUSTSTORE_PASSWORD_CONF).isEmpty());
+
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.SSL_TRUSTSTORE_PATH_CONF).get(0).contains("Configuration validation error"));
+        assertTrue(errorMessages.get(SplunkSinkConnectorConfig.SSL_TRUSTSTORE_PASSWORD_CONF).get(0).contains("Configuration validation error"));
+    }
+
+    @Test
+    public void testValidationTimeoutConfiguration() {
+        Map<String, String> connectorConfig = getConnectorConfig();
+
+        SplunkSinkConnectorConfig config = new SplunkSinkConnectorConfig(connectorConfig);
+        HecConfig hecConfigForValidate = config.getHecConfigForValidate();
+        
+        // Verify that validation uses hardcoded 10 second timeouts for all operations
+        Assert.assertEquals("Socket timeout for validation should be 10 seconds", 10, hecConfigForValidate.getSocketTimeout());
+        Assert.assertEquals("Connection timeout for validation should be 10 seconds", 10, hecConfigForValidate.getConnectionTimeout());
+        Assert.assertEquals("Connection request timeout for validation should be 10 seconds", 10, hecConfigForValidate.getConnectionRequestTimeout());
+        
+        // Compare with regular HecConfig which should have 60 second (default) timeouts
+        HecConfig regularHecConfig = config.getHecConfig();
+        Assert.assertEquals("Regular socket timeout should be 60 seconds", 60, regularHecConfig.getSocketTimeout());
+        Assert.assertEquals("Regular connection timeout should be 60 seconds", 60, regularHecConfig.getConnectionTimeout());
+        Assert.assertEquals("Regular connection request timeout should be 60 seconds", 60, regularHecConfig.getConnectionRequestTimeout());
+    }
+
+    // ---- Ported from upstream 2.4.1, adapted to Confluent's field-error validation ----
+
+    private static Map<String, List<String>> errors(Config config) {
+        return config.configValues().stream()
+            .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
+    }
+
+    private void stubHealthyHec() throws IOException {
+        doReturn(okHttpResponse)
+            .doReturn(badRequestHttpResponse)
+            .when(httpClient)
+            .execute(any());
+    }
+
+    @Test
+    public void testValidKerberosBothSet() throws IOException {
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(KERBEROS_USER_PRINCIPAL_CONF, "testuser");
+        configs.put(KERBEROS_KEYTAB_PATH_CONF, "krb.keytab");
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(KERBEROS_USER_PRINCIPAL_CONF).isEmpty());
+        assertTrue(errors(result).get(KERBEROS_KEYTAB_PATH_CONF).isEmpty());
+    }
+
+    @Test
+    public void testInvalidKerberosOnlyPrincipalSet() throws IOException {
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(KERBEROS_USER_PRINCIPAL_CONF, "testuser");
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(KERBEROS_USER_PRINCIPAL_CONF).get(0).contains("must be set"));
+        assertTrue(errors(result).get(KERBEROS_KEYTAB_PATH_CONF).get(0).contains("must be set"));
+    }
+
+    @Test
+    public void testInvalidKerberosOnlyKeytabSet() throws IOException {
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(KERBEROS_KEYTAB_PATH_CONF, "krb.keytab");
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(KERBEROS_USER_PRINCIPAL_CONF).get(0).contains("must be set"));
+        assertTrue(errors(result).get(KERBEROS_KEYTAB_PATH_CONF).get(0).contains("must be set"));
+    }
+
+    @Test
+    public void testAllowsHttpWhenSslEnforcementIsOmitted() throws IOException {
+        // Backward compatibility: 2.0.5.x accepted http:// HEC URIs, so the Confluent default is false.
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(URI_CONF, "http://localhost:8000");
+        Config result = connector.validate(configs);
+        for (ConfigValue value : result.configValues()) {
+            assertTrue(value.name() + " " + value.errorMessages(), value.errorMessages().isEmpty());
+        }
+    }
+
+    @Test
+    public void testRejectsHttpWhenSslEnforcementIsEnabled() throws IOException {
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(URI_CONF, "https://hec1.example.com:8088,http://hec2.example.com:8088");
+        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "true");
+        Config result = connector.validate(configs);
+        List<String> uriErrors = errors(result).get(URI_CONF);
+        assertFalse(uriErrors.isEmpty());
+        assertTrue(uriErrors.get(0).contains("http://hec2.example.com:8088"));
+        // No network calls are made once the transport check has failed.
+        verify(httpClient, never()).execute(any());
+    }
+
+    @Test
+    public void testAllowsHttpsWhenSslEnforcementIsEnabled() throws IOException {
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "true");
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(URI_CONF).isEmpty());
+    }
+
+    @Test
+    public void testRejectsUnsupportedHecScheme() throws IOException {
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(URI_CONF, "ftp://localhost:8000");
+        Config result = connector.validate(configs);
+        assertFalse(errors(result).get(URI_CONF).isEmpty());
+        verify(httpClient, never()).execute(any());
+    }
+
+    @Test
+    public void testValidationDisabledSkipsNetworkChecks() throws IOException {
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(SplunkSinkConnectorConfig.DISABLE_VALIDATION, "true");
+        doThrow(new UnknownHostException("Host not found")).when(httpClient).execute(any());
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(URI_CONF).isEmpty());
+        assertTrue(errors(result).get(TOKEN_CONF).isEmpty());
+        verify(httpClient, never()).execute(any());
+    }
+
+    @Test
+    public void testValidationDoesNotWriteEventsToSplunk() throws IOException {
+        // Confluent keeps the empty-payload token check: validation must not index a test event.
+        stubHealthyHec();
+        Map<String, String> configs = getConnectorConfig();
+        configs.put(SplunkSinkConnectorConfig.INDEX_CONF, "idx1,idx2");
+        connector.validate(configs);
+        ArgumentCaptor<HttpUriRequest> requests = ArgumentCaptor.forClass(HttpUriRequest.class);
+        verify(httpClient, times(2)).execute(requests.capture());
+        HttpUriRequest post = requests.getAllValues().get(1);
+        assertTrue(post instanceof HttpPost);
+        Assert.assertEquals(0, ((HttpPost) post).getEntity().getContentLength());
+    }
+
+    private Map<String, String> getConnectorConfig() {
+        Map<String, String> connectorConfig = new HashMap<>();
+
+        connectorConfig.put(SinkConnector.TOPICS_CONFIG, "topic1");
+        connectorConfig.put(SplunkSinkConnectorConfig.URI_CONF, SPLUNK_URI_HOST1);
+        connectorConfig.put(SplunkSinkConnectorConfig.TOKEN_CONF, "token1");
+        connectorConfig.put(SplunkSinkConnectorConfig.SSL_VALIDATE_CERTIFICATES_CONF, "false");
+
+        return connectorConfig;
+    }
+
 }

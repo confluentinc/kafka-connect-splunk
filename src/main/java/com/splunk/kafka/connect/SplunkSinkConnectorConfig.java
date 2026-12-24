@@ -23,35 +23,51 @@ import org.apache.kafka.common.config.ConfigException;
 import org.apache.kafka.connect.sink.SinkConnector;
 import org.apache.kafka.connect.sink.SinkTask;
 
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class SplunkSinkConnectorConfig extends AbstractConfig {
+
+    private static final Logger log = LoggerFactory.getLogger(SplunkSinkConnectorConfig.class);
+    private static final String URI_SCHEME_ERROR = "URI must start with http:// or https://";
+    private static final String URI_HOSTNAME_ERROR = "URI must include a valid hostname";
     // General
     static final String INDEX = "index";
     static final String SOURCE = "source";
     static final String SOURCETYPE = "sourcetype";
     // Required Parameters
-    static final String URI_CONF = "splunk.hec.uri";
-    static final String TOKEN_CONF = "splunk.hec.token";
+    public static final String URI_CONF = "splunk.hec.uri";
+    public static final String TOKEN_CONF = "splunk.hec.token";
     // General Parameters
-    static final String INDEX_CONF = "splunk.indexes";
+    public static final String INDEX_CONF = "splunk.indexes";
     static final String SOURCE_CONF = "splunk.sources";
-    static final String SOURCETYPE_CONF = "splunk.sourcetypes";
+    public static final String SOURCETYPE_CONF = "splunk.sourcetypes";
     static final String FLUSH_WINDOW_CONF = "splunk.flush.window";
     static final String DISABLE_VALIDATION = "splunk.validation.disable";
     static final String TOTAL_HEC_CHANNEL_CONF = "splunk.hec.total.channels";
     static final String MAX_HTTP_CONNECTION_PER_CHANNEL_CONF = "splunk.hec.max.http.connection.per.channel";
-    static final String MAX_BATCH_SIZE_CONF = "splunk.hec.max.batch.size"; // record count
+    public static final String MAX_BATCH_SIZE_CONF = "splunk.hec.max.batch.size"; // record count
     static final String HTTP_KEEPALIVE_CONF = "splunk.hec.http.keepalive";
     static final String HEC_THREDS_CONF = "splunk.hec.threads";
     static final String SOCKET_TIMEOUT_CONF = "splunk.hec.socket.timeout"; // seconds
     static final String SSL_ENFORCED_CONF = "splunk.hec.ssl.enforced";
-    static final String SSL_VALIDATE_CERTIFICATES_CONF = "splunk.hec.ssl.validate.certs";
+    // Confluent: upstream (2.2.7+) defaults this to true, which rejects existing http:// HEC URIs on
+    // validate. Keep it false so existing connectors behave exactly as on 2.0.5.x.
+    static final boolean SSL_ENFORCED_DEFAULT = false;
+    static final String CONNECTION_TIMEOUT_CONF = "splunk.hec.connection.timeout"; // seconds
+    static final String CONNECTION_REQUEST_TIMEOUT_CONF = "splunk.hec.connection.request.timeout"; // seconds
+    static final String VALIDATION_TIMEOUT_SECOND = "validation.timeout.second";
+    //10 second timeout for all validation operations to prevent hanging
+    static final int VALIDATION_TIMEOUT_SECOND_DEFAULT = 10;
+    public static final String SSL_VALIDATE_CERTIFICATES_CONF = "splunk.hec.ssl.validate.certs";
     static final String ENABLE_COMPRESSSION_CONF = "splunk.hec.enable.compression";
     // only applicable when "splunk.hec.threads" > 1
     static final String QUEUE_CAPACITY_CONF = "splunk.hec.concurrent.queue.capacity";
@@ -134,7 +150,8 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
             + "Socket timeout.By default, this is set to 60 seconds.";
     static final String SSL_ENFORCED_DOC = "Valid settings are true or false. Requires every Splunk HEC URI to use "
             + "HTTPS when enabled. Set to false only for private-network HEC deployments without TLS. "
-            + "By default, this is set to true.";
+            + "By default, this is set to false in the Confluent build to keep existing http:// HEC URIs working "
+            + "(upstream Splunk defaults to true).";
     static final String SSL_VALIDATE_CERTIFICATES_DOC = "Valid settings are true or false. Enables or disables HTTPS "
             + "certification validation. By default, this is set to true.";
     static final String ENABLE_COMPRESSSION_DOC = "Valid settings are true or false. Used for enable or disable gzip-compression. By default, this is set to false.";
@@ -163,7 +180,10 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
             + "Will trigger back-pressure event to slow collection. By default, this "
             + "is set to 1000000.";
     static final String MAX_RETRIES_DOC = "Number of retries for failed batches before giving up. By default this is set to "
-            + "5. If set to -1, the retries are never stopped.";
+            + "-1 which will retry indefinitely.";
+    // Confluent: upstream (2.2.7+) changed the default from -1 to 5, after which failed batches are
+    // dropped. Keep -1 so connectors that never set this do not start dropping data after the upgrade.
+    static final int MAX_RETRIES_DEFAULT = -1;
 
     static final String HEC_BACKOFF_PRESSURE_THRESHOLD_DOC = "The amount of time Splunk Connect for Kafka waits on errors "
             + "sending events to Splunk to attempt resending it";
@@ -235,8 +255,11 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
     final int maxBatchSize;
     final boolean httpKeepAlive;
     final int numberOfThreads;
+    final int validationTimeoutSeconds;
     final int socketTimeout;
     final boolean sslEnforced;
+    final int connectionTimeout;
+    final int connectionRequestTimeout;
     final boolean validateCertificates;
     final boolean enableCompression;
     final boolean disableValidation;
@@ -308,6 +331,9 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
         flushWindow = getInt(FLUSH_WINDOW_CONF);
         totalHecChannels = getInt(TOTAL_HEC_CHANNEL_CONF);
         socketTimeout = getInt(SOCKET_TIMEOUT_CONF);
+        validationTimeoutSeconds = getInt(VALIDATION_TIMEOUT_SECOND);
+        connectionTimeout = getInt(CONNECTION_TIMEOUT_CONF);
+        connectionRequestTimeout = getInt(CONNECTION_REQUEST_TIMEOUT_CONF);
         enrichments = parseEnrichments(getString(ENRICHMENT_CONF));
         trackData = getBoolean(TRACK_DATA_CONF);
         useRecordTimestamp = getBoolean(USE_RECORD_TIMESTAMP_CONF);
@@ -349,14 +375,14 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
     public static ConfigDef conf() {
         return new ConfigDef()
                 .define(TOKEN_CONF, ConfigDef.Type.PASSWORD, ConfigDef.Importance.HIGH, TOKEN_DOC)
-                .define(URI_CONF, ConfigDef.Type.STRING, ConfigDef.Importance.HIGH, URI_DOC)
+                .define(URI_CONF, ConfigDef.Type.STRING, ConfigDef.NO_DEFAULT_VALUE, new UriValidator(), ConfigDef.Importance.HIGH, URI_DOC)
                 .define(RAW_CONF, ConfigDef.Type.BOOLEAN, false, ConfigDef.Importance.MEDIUM, RAW_DOC)
                 .define(ACK_CONF, ConfigDef.Type.BOOLEAN, false, ConfigDef.Importance.MEDIUM, ACK_DOC)
                 .define(INDEX_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, INDEX_DOC)
                 .define(SOURCETYPE_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, SOURCETYPE_DOC)
                 .define(SOURCE_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, SOURCE_DOC)
                 .define(HTTP_KEEPALIVE_CONF, ConfigDef.Type.BOOLEAN, true, ConfigDef.Importance.MEDIUM, HTTP_KEEPALIVE_DOC)
-                .define(SSL_ENFORCED_CONF, ConfigDef.Type.BOOLEAN, true, ConfigDef.Importance.HIGH, SSL_ENFORCED_DOC)
+                .define(SSL_ENFORCED_CONF, ConfigDef.Type.BOOLEAN, SSL_ENFORCED_DEFAULT, ConfigDef.Importance.HIGH, SSL_ENFORCED_DOC)
                 .define(SSL_VALIDATE_CERTIFICATES_CONF, ConfigDef.Type.BOOLEAN, true, ConfigDef.Importance.MEDIUM, SSL_VALIDATE_CERTIFICATES_DOC)
                 .define(SSL_TRUSTSTORE_PATH_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.HIGH, SSL_TRUSTSTORE_PATH_DOC)
                 .define(SSL_TRUSTSTORE_TYPE_CONF, ConfigDef.Type.STRING, "JKS", ConfigDef.Importance.LOW, SSL_TRUSTSTORE_TYPE_DOC)
@@ -371,13 +397,15 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
                 .define(FLUSH_WINDOW_CONF, ConfigDef.Type.INT, 30, ConfigDef.Importance.LOW, FLUSH_WINDOW_DOC)
                 .define(TOTAL_HEC_CHANNEL_CONF, ConfigDef.Type.INT, 2, ConfigDef.Importance.HIGH, TOTAL_HEC_CHANNEL_DOC)
                 .define(SOCKET_TIMEOUT_CONF, ConfigDef.Type.INT, 60, ConfigDef.Importance.LOW, SOCKET_TIMEOUT_DOC)
+                .define(CONNECTION_TIMEOUT_CONF, ConfigDef.Type.INT, 60, ConfigDef.Importance.LOW, SOCKET_TIMEOUT_DOC)
+                .define(CONNECTION_REQUEST_TIMEOUT_CONF, ConfigDef.Type.INT, 60, ConfigDef.Importance.LOW, SOCKET_TIMEOUT_DOC)
                 .define(ENRICHMENT_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.LOW, ENRICHMENT_DOC)
                 .define(TRACK_DATA_CONF, ConfigDef.Type.BOOLEAN, false, ConfigDef.Importance.LOW, TRACK_DATA_DOC)
                 .define(USE_RECORD_TIMESTAMP_CONF, ConfigDef.Type.BOOLEAN, true, ConfigDef.Importance.MEDIUM, USE_RECORD_TIMESTAMP_DOC)
                 .define(HEC_THREDS_CONF, ConfigDef.Type.INT, 1, ConfigDef.Importance.LOW, HEC_THREADS_DOC)
                 .define(LINE_BREAKER_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, LINE_BREAKER_DOC)
                 .define(MAX_OUTSTANDING_EVENTS_CONF, ConfigDef.Type.INT, 1000000, ConfigDef.Importance.MEDIUM, MAX_OUTSTANDING_EVENTS_DOC)
-                .define(MAX_RETRIES_CONF, ConfigDef.Type.INT, 5, ConfigDef.Importance.MEDIUM, MAX_RETRIES_DOC)
+                .define(MAX_RETRIES_CONF, ConfigDef.Type.INT, MAX_RETRIES_DEFAULT, ConfigDef.Importance.MEDIUM, MAX_RETRIES_DOC)
                 .define(HEC_BACKOFF_PRESSURE_THRESHOLD, ConfigDef.Type.INT, 60, ConfigDef.Importance.MEDIUM, HEC_BACKOFF_PRESSURE_THRESHOLD_DOC)
                 .define(HEC_EVENT_FORMATTED_CONF, ConfigDef.Type.BOOLEAN, false, ConfigDef.Importance.LOW, HEC_EVENT_FORMATTED_DOC)
                 .define(MAX_BATCH_SIZE_CONF, ConfigDef.Type.INT, 500, ConfigDef.Importance.MEDIUM, MAX_BATCH_SIZE_DOC)
@@ -397,7 +425,8 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
                 .define(REGEX_TIMEOUT_MS_CONF, ConfigDef.Type.INT, 500, ConfigDef.Range.atLeast(1), ConfigDef.Importance.MEDIUM, REGEX_TIMEOUT_MS_DOC)
                 .define(TIMESTAMP_FORMAT_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, TIMESTAMP_FORMAT_DOC)
                 .define(TIMESTAMP_TIMEZONE_CONF, ConfigDef.Type.STRING, "", ConfigDef.Importance.MEDIUM, TIMESTAMP_TIMEZONE_DOC)
-                .define(QUEUE_CAPACITY_CONF, ConfigDef.Type.INT, 100, ConfigDef.Importance.LOW, QUEUE_CAPACITY_DOC);
+                .define(QUEUE_CAPACITY_CONF, ConfigDef.Type.INT, 100, ConfigDef.Importance.LOW, QUEUE_CAPACITY_DOC)
+                .defineInternal(VALIDATION_TIMEOUT_SECOND, ConfigDef.Type.INT, VALIDATION_TIMEOUT_SECOND_DEFAULT, ConfigDef.Importance.LOW);
     }
 
     /**
@@ -407,6 +436,8 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
         HecConfig config = new HecConfig(Arrays.asList(splunkURI.split(",")), splunkToken);
         config.setDisableSSLCertVerification(!validateCertificates)
               .setSocketTimeout(socketTimeout)
+              .setConnectionTimeout(connectionTimeout)
+              .setConnectionRequestTimeout(connectionRequestTimeout)
               .setMaxHttpConnectionPerChannel(maxHttpConnPerChannel)
               .setTotalChannels(totalHecChannels)
               .setEventBatchTimeout(eventBatchTimeout)
@@ -425,6 +456,30 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
               .setKerberosKeytabPath(kerberosKeytabPath)
               .setConcurrentHecQueueCapacity(queueCapacity)
               .setAutoExtractTimestamp(autoExtractTimestamp);
+        return config;
+    }
+
+    public HecConfig getHecConfigForValidate() {
+        HecConfig config = new HecConfig(Arrays.asList(splunkURI.split(",")), splunkToken);
+        config.setDisableSSLCertVerification(!validateCertificates)
+            .setSocketTimeout(validationTimeoutSeconds)
+            .setConnectionTimeout(validationTimeoutSeconds)
+            .setConnectionRequestTimeout(validationTimeoutSeconds)
+            .setMaxHttpConnectionPerChannel(maxHttpConnPerChannel)
+            .setTotalChannels(totalHecChannels)
+            .setEventBatchTimeout(eventBatchTimeout)
+            .setHttpKeepAlive(httpKeepAlive)
+            .setAckPollInterval(ackPollInterval)
+            .setlbPollInterval(lbPollInterval)
+            .setAckPollThreads(ackPollThreads)
+            .setEnableChannelTracking(trackData)
+            .setBackoffThresholdSeconds(backoffThresholdSeconds)
+            .setTrustStorePath(trustStorePath)
+            .setTrustStoreType(trustStoreType)
+            .setTrustStorePassword(trustStorePassword)
+            .setHasCustomTrustStore(hasTrustStorePath)
+            .setKerberosPrincipal(kerberosUserPrincipal)
+            .setKerberosKeytabPath(kerberosKeytabPath);
         return config;
     }
 
@@ -449,6 +504,8 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
                 + "trustStorePath:" + trustStorePath + ", "
                 + "trustStoreType:" + trustStoreType + ", "
                 + "socketTimeout:" + socketTimeout + ", "
+                + "connectionTimeout:" + connectionTimeout + ", "
+                + "connectionRequestTimeout:" + connectionRequestTimeout + ", "
                 + "eventBatchTimeout:" + eventBatchTimeout + ", "
                 + "ackPollInterval:" + ackPollInterval + ", "
                 + "ackPollThreads:" + ackPollThreads + ", "
@@ -588,6 +645,40 @@ public final class SplunkSinkConnectorConfig extends AbstractConfig {
             }
             if (!getNamedGroupCandidates(regex)) {
                 throw new ConfigException("Named capture group 'time' can't be found for timestamp extraction");
+            }
+        }
+    }
+
+    /**
+     * Validator for Splunk HEC URI configuration
+     */
+    private static class UriValidator implements ConfigDef.Validator {
+        @Override
+        public void ensureValid(String name, Object value) {
+            if (value == null || value.toString().trim().isEmpty()) {
+                throw new ConfigException(name, value, "URI cannot be null or empty");
+            }
+            String uriString = value.toString();
+            
+            // Validate each URI in the comma-separated list
+            String[] uris = uriString.split(",");
+            for (String uri : uris) {
+                try {
+                    URI parsedUri = new URI(uri.trim());
+                    if (parsedUri.getScheme() == null || 
+                        (!parsedUri.getScheme().equalsIgnoreCase("http") && 
+                         !parsedUri.getScheme().equalsIgnoreCase("https"))) {
+                        log.error(URI_SCHEME_ERROR);
+                        throw new ConfigException(name, uri, URI_SCHEME_ERROR);
+                    }
+                    if (parsedUri.getHost() == null || parsedUri.getHost().isEmpty()) {
+                        log.error(URI_HOSTNAME_ERROR);
+                        throw new ConfigException(name, uri, URI_HOSTNAME_ERROR);
+                    }
+                } catch (URISyntaxException e) {
+                    log.error("Invalid URI format: " + e.getMessage());
+                    throw new ConfigException(name, uri, "Invalid URI format: " + e.getMessage());
+                }
             }
         }
     }
