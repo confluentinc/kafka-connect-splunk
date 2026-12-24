@@ -20,6 +20,7 @@ import com.splunk.hecclient.HecConfig;
 import org.apache.http.HttpStatus;
 import org.apache.http.HttpVersion;
 import org.apache.http.client.methods.CloseableHttpResponse;
+import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
 import org.apache.http.client.methods.HttpUriRequest;
 import org.apache.http.entity.ContentType;
@@ -38,7 +39,6 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.mockito.Spy;
 
-import org.mockito.ArgumentCaptor;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
@@ -53,9 +53,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.when;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.doAnswer;
 import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_KEYTAB_PATH_CONF;
 import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.KERBEROS_USER_PRINCIPAL_CONF;
 import static com.splunk.kafka.connect.SplunkSinkConnectorConfig.TOKEN_CONF;
@@ -332,6 +330,17 @@ class SplunkSinkConnecterTest {
             .collect(Collectors.toMap(ConfigValue::name, ConfigValue::errorMessages));
     }
 
+    // Records each request and answers like a healthy HEC with a valid token.
+    private List<HttpUriRequest> recordRequests() throws IOException {
+        List<HttpUriRequest> requests = new java.util.ArrayList<>();
+        doAnswer(invocation -> {
+            HttpUriRequest request = invocation.getArgument(0);
+            requests.add(request);
+            return request instanceof HttpGet ? okHttpResponse : badRequestHttpResponse;
+        }).when(httpClient).execute(any());
+        return requests;
+    }
+
     private void stubHealthyHec() throws IOException {
         doReturn(okHttpResponse)
             .doReturn(badRequestHttpResponse)
@@ -384,6 +393,7 @@ class SplunkSinkConnecterTest {
 
     @Test
     public void testRejectsHttpWhenSslEnforcementIsEnabled() throws IOException {
+        List<HttpUriRequest> requests = recordRequests();
         Map<String, String> configs = getConnectorConfig();
         configs.put(URI_CONF, "https://hec1.example.com:8088,http://hec2.example.com:8088");
         configs.put(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF, "true");
@@ -392,7 +402,7 @@ class SplunkSinkConnecterTest {
         assertFalse(uriErrors.isEmpty());
         assertTrue(uriErrors.get(0).contains("http://hec2.example.com:8088"));
         // No network calls are made once the transport check has failed.
-        verify(httpClient, never()).execute(any());
+        Assert.assertTrue(requests.isEmpty());
     }
 
     @Test
@@ -406,36 +416,40 @@ class SplunkSinkConnecterTest {
 
     @Test
     public void testRejectsUnsupportedHecScheme() throws IOException {
+        List<HttpUriRequest> requests = recordRequests();
         Map<String, String> configs = getConnectorConfig();
         configs.put(URI_CONF, "ftp://localhost:8000");
         Config result = connector.validate(configs);
         assertFalse(errors(result).get(URI_CONF).isEmpty());
-        verify(httpClient, never()).execute(any());
+        Assert.assertTrue(requests.isEmpty());
     }
 
     @Test
     public void testValidationDisabledSkipsNetworkChecks() throws IOException {
+        List<HttpUriRequest> requests = recordRequests();
         Map<String, String> configs = getConnectorConfig();
         configs.put(SplunkSinkConnectorConfig.DISABLE_VALIDATION, "true");
-        doThrow(new UnknownHostException("Host not found")).when(httpClient).execute(any());
         Config result = connector.validate(configs);
         assertTrue(errors(result).get(URI_CONF).isEmpty());
         assertTrue(errors(result).get(TOKEN_CONF).isEmpty());
-        verify(httpClient, never()).execute(any());
+        Assert.assertTrue(requests.isEmpty());
     }
 
     @Test
     public void testValidationDoesNotWriteEventsToSplunk() throws IOException {
         // Confluent keeps the empty-payload token check: validation must not index a test event.
-        stubHealthyHec();
+        List<HttpUriRequest> requests = recordRequests();
         Map<String, String> configs = getConnectorConfig();
+        configs.put(SinkConnector.TOPICS_CONFIG, "topic1,topic2");
         configs.put(SplunkSinkConnectorConfig.INDEX_CONF, "idx1,idx2");
-        connector.validate(configs);
-        ArgumentCaptor<HttpUriRequest> requests = ArgumentCaptor.forClass(HttpUriRequest.class);
-        verify(httpClient, times(2)).execute(requests.capture());
-        HttpUriRequest post = requests.getAllValues().get(1);
-        assertTrue(post instanceof HttpPost);
-        Assert.assertEquals(0, ((HttpPost) post).getEntity().getContentLength());
+        Config result = connector.validate(configs);
+        assertTrue(errors(result).get(URI_CONF).toString(), errors(result).get(URI_CONF).isEmpty());
+        assertTrue(errors(result).get(TOKEN_CONF).isEmpty());
+        // One health check and one token check, no matter how many indexes are configured.
+        Assert.assertEquals(2, requests.size());
+        assertTrue(requests.get(0) instanceof HttpGet);
+        assertTrue(requests.get(1) instanceof HttpPost);
+        Assert.assertEquals(0, ((HttpPost) requests.get(1)).getEntity().getContentLength());
     }
 
     private Map<String, String> getConnectorConfig() {

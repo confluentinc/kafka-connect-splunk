@@ -7,6 +7,8 @@ import org.apache.kafka.test.TestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.kafka.common.resource.Resource.CLUSTER_NAME;
@@ -21,8 +23,13 @@ public abstract class BaseConnectorIT {
   protected static final String TEST_TOPIC = "test-data";
 
   protected void startConnect() {
+    // The connector jar has no ServiceLoader manifest (neither upstream nor 2.0.5.x ships one;
+    // Cloud images generate them). Newer CE workers default to service_load discovery, so scan too.
+    Map<String, String> workerProps = new HashMap<>();
+    workerProps.put("plugin.discovery", "hybrid_warn");
     connect = new EmbeddedConnectCluster.Builder()
         .name(CLUSTER_NAME)
+        .workerProps(workerProps)
         .build();
     connect.start();
   }

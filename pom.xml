@@ -23,11 +23,8 @@
         <junit.vintage.version>5.9.2</junit.vintage.version>
         <junit.platform.version>1.9.2</junit.platform.version>
         <jackson.version>2.23.1</jackson.version>
-        <!-- Compile against the oldest tested Connect API for forward compatibility.
-             Confluent: own property name so the parent's Kafka version properties are not overridden. -->
-        <splunk.connect.api.version>4.2.2</splunk.connect.api.version>
         <java.version>17</java.version>
-        <testcontainers.version>1.19.7</testcontainers.version>
+        <testcontainers.version>1.21.4</testcontainers.version>
         <slf4j.version>2.0.7</slf4j.version>
         <sonar.coverage.jacoco.xmlReportPaths>${project.build.directory}/site/jacoco/jacoco.xml</sonar.coverage.jacoco.xmlReportPaths>
     </properties>
@@ -51,7 +48,8 @@
         <dependency>
             <groupId>org.apache.kafka</groupId>
             <artifactId>connect-api</artifactId>
-            <version>${splunk.connect.api.version}</version>
+            <!-- Confluent: version comes from the parent (CE Kafka), as on 2.0.5.x, so it matches
+                 the connect-runtime / kafka-clients used by the integration tests. -->
             <!-- Kafka Connect supplies this API at runtime; do not shade it into the connector. -->
             <scope>provided</scope>
             <exclusions>
@@ -219,6 +217,14 @@
             <artifactId>connect-runtime</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- Confluent: keep connect-json on the same CE build as connect-runtime in the
+             integration tests (it otherwise resolves to a mismatched -ccs build). -->
+        <dependency>
+            <groupId>org.apache.kafka</groupId>
+            <artifactId>connect-json</artifactId>
+            <version>${ce.kafka.version}</version>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.apache.kafka</groupId>
             <artifactId>connect-runtime</artifactId>
@@ -259,15 +265,19 @@
 
         <!-- Install format converters separately, with their own dependencies,
              under plugin.path. The connector consumes Kafka Connect records. -->
+        <!-- Confluent: upstream declares these at compile scope, which shades ~1000 unused
+             jacoco/maven/plexus classes (and their CVEs) into the plugin jar. Not used by main code. -->
         <dependency>
-            <groupId>org.jacoco</groupId> 
+            <groupId>org.jacoco</groupId>
             <artifactId>jacoco-maven-plugin</artifactId>
             <version>0.8.9</version>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.codehaus.plexus</groupId>
             <artifactId>plexus-utils</artifactId>
             <version>4.0.3</version>
+            <scope>test</scope>
         </dependency>
 
     </dependencies>
