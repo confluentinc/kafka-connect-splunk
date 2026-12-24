@@ -69,8 +69,6 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
         if(connectorConfig.flushWindow > 0) {
             flushWindow = connectorConfig.flushWindow * Long.valueOf(1000); // Flush window set to user configured value (Multiply by 1000 as all the calculations are done in milliseconds)
         }
-
-        log.info("kafka-connect-splunk task starts with config={}", connectorConfig);
     }
 
     @Override
@@ -273,8 +271,11 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                         record.topic(), record.kafkaPartition(), record.kafkaOffset(), ex);
                 continue;
             } catch (HecException ex) {
-                log.error("ignore malformed event for topicPartitionOffset=({}, {}, {})",
-                        record.topic(), record.kafkaPartition(), record.kafkaOffset(), ex);
+                // Log only the exception type, not the wrapped throwable: its cause is a
+                // serialization exception built over the Kafka record value, which must not be
+                // logged. The topic/partition/offset above already identify the record.
+                log.error("ignore malformed event for topicPartitionOffset=({}, {}, {}), exception: {}",
+                        record.topic(), record.kafkaPartition(), record.kafkaOffset(), ex.getClass().getName());
                 event = createHecEventFromMalformed(record);
             }
 
@@ -362,7 +363,6 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
         if (hec != null) {
             hec.close();
         }
-        log.info("kafka-connect-splunk task ends with config={}", connectorConfig);
     }
 
     @Override
@@ -400,7 +400,7 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                 event.setTied(record);
                 event.addFields(connectorConfig.enrichments);
             } catch(Exception e) {
-                log.error("event does not follow correct HEC pre-formatted format: {}", record.value().toString(), e);
+                log.trace("event does not follow correct HEC pre-formatted format for record having offset: {}, topic Name: {} and topic Partition: {}", record.kafkaOffset(), record.topic(), record.kafkaPartition());
                 event = createHECEventNonFormatted(record);
             }
         } else {
@@ -548,7 +548,8 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                 timestamp = (matcher.group("time"));
             }
         } catch (Exception e) {
-            log.warn("Couldn't extract timestamp", e);
+            // Confluent: log only the exception type; its message can contain part of the record value.
+            log.warn("Couldn't extract timestamp, exception: {}", e.getClass().getName());
             return;
         }
 
@@ -559,7 +560,8 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                 event.setTime(epoch / (Math.pow(10, Long.toString(long_epoch).length()-10.00)));
                 
             } catch (Exception e) {
-                log.warn("Could not set the time", e);
+                // Confluent: log only the exception type; its message can contain part of the record value.
+                log.warn("Could not set the time, exception: {}", e.getClass().getName());
             }
         } else {
             SimpleDateFormat df = new SimpleDateFormat(connectorConfig.timestampFormat);
@@ -571,7 +573,8 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                 date = df.parse(timestamp);
                 event.setTime(date.getTime() / 1000.0);
             } catch (ParseException e) {
-                log.warn("Couldn't parse the timestamp", e);
+                // Confluent: log only the exception type; its message can contain part of the record value.
+                log.warn("Couldn't parse the timestamp, exception: {}", e.getClass().getName());
             }
         }
     }
