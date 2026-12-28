@@ -328,6 +328,34 @@
                     </execution>
                 </executions>
             </plugin>
+            <!-- Confluent: the Semaphore Trivy scan (service bot pipeline) scans target/components/packages.
+                 Put the shaded plugin jar there so the scan covers exactly the jar Cloud ships. Declared
+                 after maven-shade-plugin so it runs after shading in the package phase. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>stage-plugin-for-cve-scan</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-resources</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/components/packages/${project.artifactId}-${project.version}/lib</outputDirectory>
+                            <resources>
+                                <resource>
+                                    <directory>${project.build.directory}</directory>
+                                    <includes>
+                                        <include>${project.build.finalName}.jar</include>
+                                    </includes>
+                                    <filtering>false</filtering>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
             <plugin>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <version>3.11.0</version>
