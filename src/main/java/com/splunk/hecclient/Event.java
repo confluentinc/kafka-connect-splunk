@@ -23,9 +23,7 @@ import com.fasterxml.jackson.databind.util.StdDateFormat;
 import org.slf4j.*;
 
 import java.io.*;
-import java.text.SimpleDateFormat;
 import java.util.Map;
-import java.util.TimeZone;
 
 /**
  * Event is an abstract class that represents a bare bones implementation of a Splunk Event. Every event that arrives
@@ -50,9 +48,10 @@ public abstract class Event {
     static {
         jsonMapper = new ObjectMapper();
         jsonMapper.registerModule(new com.splunk.kafka.connect.JacksonStructModule());
-        SimpleDateFormat df = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ");
-        df.setTimeZone(TimeZone.getTimeZone("UTC"));
-        jsonMapper.setDateFormat(df);
+        // Confluent: keep the 2.0.5.x date format (Jackson StdDateFormat, UTC, e.g.
+        // 2018-04-27T14:18:37.123+00:00). Upstream 2.0.8+ writes +0000, which would change how
+        // Connect Date/Timestamp fields appear in events already being indexed in Splunk.
+        jsonMapper.setDateFormat(StdDateFormat.instance);
     }
 
     protected static final Logger log = LoggerFactory.getLogger(Event.class);

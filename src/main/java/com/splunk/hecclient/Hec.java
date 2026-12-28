@@ -303,7 +303,10 @@ public class Hec implements HecInf {
         int poolSizePerDest = config.getMaxHttpConnectionPerChannel();
         httpClientBuilder.setDisableSSLCertVerification(config.getDisableSSLCertVerification())
                 .setMaxConnectionPoolSizePerDestination(poolSizePerDest)
-                .setMaxConnectionPoolSize(poolSizePerDest * config.getUris().size());
+                .setMaxConnectionPoolSize(poolSizePerDest * config.getUris().size())
+                .setSocketTimeout(config.getSocketTimeout())
+                .setConnectionTimeout(config.getConnectionTimeout())
+                .setConnectionRequestTimeout(config.getConnectionRequestTimeout());
         return httpClientBuilder;
     }
 

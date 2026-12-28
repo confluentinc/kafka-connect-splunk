@@ -49,14 +49,15 @@ public class SplunkSinkConnectorConfigTest {
     }
 
     @Test
-    public void defaultsMaxRetriesToFive() {
+    public void defaultsMaxRetriesToRetryForever() {
+        // Confluent keeps the 2.0.5.x default of -1 (upstream 2.2.7+ uses 5, then drops the batch).
         UnitUtil uu = new UnitUtil(0);
         Map<String, String> config = uu.createTaskConfig();
         config.remove(SplunkSinkConnectorConfig.MAX_RETRIES_CONF);
 
         SplunkSinkConnectorConfig connectorConfig = new SplunkSinkConnectorConfig(config);
 
-        Assert.assertEquals(5, connectorConfig.maxRetries);
+        Assert.assertEquals(-1, connectorConfig.maxRetries);
     }
 
     @Test
@@ -82,13 +83,14 @@ public class SplunkSinkConnectorConfigTest {
     }
 
     @Test
-    public void sslEnforcementDefaultsToTrue() {
+    public void sslEnforcementDefaultsToFalse() {
+        // Confluent keeps http:// HEC URIs working by default (upstream 2.2.7+ defaults to true).
         ConfigDef.ConfigKey configKey = SplunkSinkConnectorConfig.conf()
                 .configKeys()
                 .get(SplunkSinkConnectorConfig.SSL_ENFORCED_CONF);
 
         Assert.assertNotNull(configKey);
-        Assert.assertEquals(true, configKey.defaultValue);
+        Assert.assertEquals(false, configKey.defaultValue);
     }
 
     @Test
@@ -374,6 +376,32 @@ public class SplunkSinkConnectorConfigTest {
         values.put(SplunkSinkConnectorConfig.REGEX_TIMEOUT_MS_CONF, "-1");
 
         new SplunkSinkConnectorConfig(values);
+    }
+
+    @Test(expected = ConfigException.class)
+    public void testInvalidHecUri() {
+        UnitUtil uu = new UnitUtil(0);
+        Map<String, String> config = uu.createTaskConfig();
+        config.put(SplunkSinkConnectorConfig.URI_CONF, "{input splunk URI}");
+        new SplunkSinkConnectorConfig(config);
+    }
+
+    @Test
+    public void testValidHecUriMultiple() {
+        UnitUtil uu = new UnitUtil(0);
+        Map<String, String> config = uu.createTaskConfig();
+        config.put(SplunkSinkConnectorConfig.URI_CONF, "https://hec1.example.com:8088,https://hec2.example.com:8088");
+        SplunkSinkConnectorConfig connectorConfig = new SplunkSinkConnectorConfig(config);
+        Assert.assertEquals("https://hec1.example.com:8088,https://hec2.example.com:8088", connectorConfig.splunkURI);
+    }
+
+    @Test
+    public void testValidHecUriWithIpAddress() {
+        UnitUtil uu = new UnitUtil(0);
+        Map<String, String> config = uu.createTaskConfig();
+        config.put(SplunkSinkConnectorConfig.URI_CONF, "https://192.168.1.100:8088");
+        SplunkSinkConnectorConfig connectorConfig = new SplunkSinkConnectorConfig(config);
+        Assert.assertEquals("https://192.168.1.100:8088", connectorConfig.splunkURI);
     }
 
     private void assertMeta(final SplunkSinkConnectorConfig connectorConfig) {
