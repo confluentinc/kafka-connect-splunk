@@ -131,12 +131,8 @@ public final class HecAckPoller implements Poller {
             return;
         }
         
-        if (resp.getText() == "Invalid data format") {
-            log.warn("Invalid Splunk HEC data format. Ignoring events. channel={} index={} batch={}", channel, channel.getIndexer(), batch.getUUID());
-            batch.commit();
-            List<EventBatch> committedBatches = new ArrayList<>();
-            committedBatches.add(batch);
-            pollerCallback.onEventCommitted(committedBatches);
+        if (!resp.isSucceed()) {
+            fail(channel, batch, resp.toException());
             return;
         }
 

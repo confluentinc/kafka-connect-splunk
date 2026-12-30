@@ -24,6 +24,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.*;
 import java.util.*;
+import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
 
 public abstract class EventBatch {
@@ -37,6 +38,9 @@ public abstract class EventBatch {
 
     private volatile int status = INIT;
     private int failureCount = 0;
+    private Exception failure; // why the last attempt failed
+    private Event rejectedEvent; // event that Splunk reported as invalid, if any
+    private long nextRetryTime = 0; // in milliseconds
     private boolean enableCompression;
     private long sendTimestamp = System.currentTimeMillis() / 1000; // in seconds
     protected int len;
@@ -93,6 +97,87 @@ public abstract class EventBatch {
     public final EventBatch commit() {
         status = COMMITTED;
         return this;
+    }
+
+    /** Forgets the last failure, because it was not a real attempt. */
+    public final void discountFailure() {
+        failureCount -= 1;
+    }
+
+    /**
+     * Records why the batch failed. The invalid event is kept as an object and not as a position,
+     * because events of closed partitions are removed from failed batches.
+     */
+    public final void setFailure(final Exception failure) {
+        this.failure = failure;
+        this.rejectedEvent = null;
+        if (failure instanceof HecException) {
+            int position = ((HecException) failure).getInvalidEventNumber();
+            if (position >= 0 && position < events.size()) {
+                rejectedEvent = events.get(position);
+            }
+        }
+    }
+
+    public final Exception getFailure() {
+        return failure;
+    }
+
+    /** The event that Splunk reported as invalid, or null. */
+    public final Event getRejectedEvent() {
+        return rejectedEvent;
+    }
+
+    public final void setNextRetryTime(final long nextRetryTime) {
+        this.nextRetryTime = nextRetryTime;
+    }
+
+    public final long getNextRetryTime() {
+        return nextRetryTime;
+    }
+
+    /**
+     * Splits the batch to find the event that Splunk rejects. If Splunk reported its position, the result is the
+     * events before it, the event itself and the events after it. Otherwise the batch is cut in half.
+     *
+     * @return new batches, each smaller than this one, with all events in the same order
+     */
+    public final List<EventBatch> split() {
+        int size = events.size();
+        int from = size / 2;
+        int to = from;
+        for (int i = 0; i < size; i++) {
+            if (events.get(i) == rejectedEvent) {
+                from = i;
+                to = i + 1;
+                break;
+            }
+        }
+
+        List<EventBatch> parts = new ArrayList<>();
+        addPart(parts, 0, from);
+        addPart(parts, from, to);
+        addPart(parts, to, size);
+        return parts;
+    }
+
+    private void addPart(List<EventBatch> parts, int from, int to) {
+        if (from == to) {
+            return;
+        }
+        EventBatch part = createFromThis();
+        part.setEnableCompression(enableCompression);
+        for (Event event: events.subList(from, to)) {
+            part.add(event);
+        }
+        parts.add(part);
+    }
+
+    /** Removes events and keeps the batch length, which is sent as Content-Length, correct. */
+    public final void removeEventsIf(final Predicate<Event> filter) {
+        if (events.removeIf(filter)) {
+            len = events.stream().mapToInt(Event::length).sum();
+        }
     }
 
     public final int getFailureCount() {

@@ -109,7 +109,7 @@ public final class LoadBalancer implements LoadBalancerInf {
         }
 
         // all indexers have back pressure
-        throw new HecException("All channels have back pressure");
+        throw new HecBackPressureException("All channels have back pressure");
     }
 
     @Override

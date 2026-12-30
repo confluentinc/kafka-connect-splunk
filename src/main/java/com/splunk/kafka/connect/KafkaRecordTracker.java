@@ -106,19 +106,55 @@ final class KafkaRecordTracker {
         }
     }
 
-    public Collection<EventBatch> getAndRemoveFailedRecords() {
-        Collection<EventBatch> records = new ArrayList<>();
-        while (!failed.isEmpty()) {
-            final EventBatch batch = failed.poll();
-            /* Don't return null batches. */
-            if (batch != null) {
-                /* Purge events from closed partitions because it won't be
-                 * possible to commit their offsets. */
-                batch.getEvents().removeIf(e -> !partitions.contains(getPartitionFromEvent(e)));
-                records.add(batch);
+    /**
+     * Point the events of a split batch to their new, smaller batches, so that each offset moves
+     * only when its own batch is done. Offsets that are now tracked by another batch, which can
+     * happen when a partition is closed and opened again, are left alone.
+     *
+     * @param from  the batch that was split
+     * @param parts the batches that replace it
+     */
+    public void replaceEventBatch(final EventBatch from, final List<EventBatch> parts) {
+        for (final EventBatch part: parts) {
+            for (final Event event: part.getEvents()) {
+                final TopicPartition tp = getPartitionFromEvent(event);
+                final ConcurrentNavigableMap<Long, EventBatch> tpRecords = tp == null ? null : all.get(tp);
+                if (tpRecords != null) {
+                    tpRecords.computeIfPresent(((SinkRecord) event.getTied()).kafkaOffset(),
+                            (offset, current) -> current == from ? part : current);
+                }
             }
         }
+    }
+
+    public Collection<EventBatch> getAndRemoveFailedRecords() {
+        return getAndRemoveFailedRecords(Long.MAX_VALUE);
+    }
+
+    /**
+     * Return the failed batches whose retry time has come. The others stay in the failed list.
+     *
+     * @param now current time in milliseconds
+     */
+    public Collection<EventBatch> getAndRemoveFailedRecords(final long now) {
+        Collection<EventBatch> records = new ArrayList<>();
+        for (Iterator<EventBatch> iter = failed.iterator(); iter.hasNext();) {
+            final EventBatch batch = iter.next();
+            if (batch.getNextRetryTime() > now) {
+                continue;
+            }
+            iter.remove();
+            /* Purge events from closed partitions because it won't be
+             * possible to commit their offsets. */
+            batch.removeEventsIf(e -> !partitions.contains(getPartitionFromEvent(e)));
+            records.add(batch);
+        }
         return records;
+    }
+
+    /** Failed batches that are waiting for their next attempt. */
+    public Collection<EventBatch> getFailedBatches() {
+        return Collections.unmodifiableCollection(failed);
     }
 
     /**

@@ -16,6 +16,7 @@
 package com.splunk.hecclient;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
 @JsonIgnoreProperties(ignoreUnknown = true)
 final class PostResponse {
@@ -23,6 +24,8 @@ final class PostResponse {
     private String text;
     private int code = -1;
     private long ackId = -1;
+    @JsonProperty("invalid-event-number")
+    private int invalidEventNumber = HecException.UNKNOWN;
 
     PostResponse() {
     }
@@ -37,6 +40,12 @@ final class PostResponse {
 
     public long getAckId() {
         return ackId;
+    }
+
+    /** For a response with HTTP status 200 whose code says that the events were not accepted. */
+    HecException toException() {
+        return new HecException(String.format("failed to post events text=%s, code=%d", text, code),
+                200, code, invalidEventNumber);
     }
 
     public PostResponse setCode(int c) {

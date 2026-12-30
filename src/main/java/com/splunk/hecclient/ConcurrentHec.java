@@ -57,7 +57,9 @@ public class ConcurrentHec implements HecInf {
     @Override
     public final void send(final EventBatch batch) {
         try {
-            batches.offer(batch, 1000, TimeUnit.MILLISECONDS);
+            if (!batches.offer(batch, 1000, TimeUnit.MILLISECONDS)) {
+                throw new HecBackPressureException("send queue is full");
+            }
         } catch (InterruptedException ex) {
             throw new HecException("failed to offer batch into queue", ex);
         }

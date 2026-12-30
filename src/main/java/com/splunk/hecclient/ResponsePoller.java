@@ -65,11 +65,8 @@ public final class ResponsePoller implements Poller {
         try {
             PostResponse response = jsonMapper.readValue(resp, PostResponse.class);
             if (!response.isSucceed()) {
-                fail(channel, batch, new HecException(response.getText()));
+                fail(channel, batch, response.toException());
                 return;
-            }
-            if (response.getText() == "Invalid data format") {
-                log.warn("Invalid Splunk HEC data format. Ignoring events. channel={} index={} batch={}", channel, channel.getIndexer(), batch.getUUID());
             }
         } catch (Exception ex) {
             log.error("failed to parse response", ex);

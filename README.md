@@ -161,7 +161,8 @@ Use the below schema to configure Splunk Connect for Kafka
 | `splunk.hec.ssl.trust.store.password` | Password for Java KeyStore. |`""`|
 | `splunk.hec.json.event.formatted` | Set to `true` for events that are already in HEC format. Valid settings are `true` or `false`. |`false`|
 | `splunk.hec.max.outstanding.events` | Maximum amount of un-acknowledged events kept in memory by connector. Will trigger back-pressure event to slow down collection if reached. | `1000000` |
-| `splunk.hec.max.retries` | Amount of times a failed batch will attempt to resend before dropping events completely. Warning: This will result in data loss, default is `-1` which will retry indefinitely  | `-1` |
+| `splunk.hec.max.retries` | Number of times a batch that failed with a temporary error is resent. When the retries run out, the task fails without committing the offsets, so no data is lost. Default is `-1` which will retry indefinitely. Permanent errors are never retried: a bad record goes to the DLQ if `errors.tolerance=all` and `errors.deadletterqueue.topic.name` are set, anything else fails the task. | `-1` |
+| `splunk.hec.retry.backoff.max.ms` | Longest wait in milliseconds between two retries of the same failed batch. The wait starts at 1 second and doubles after each attempt. `0` retries without waiting. | `60000` |
 | `splunk.hec.backoff.threshhold.seconds` | The amount of time Splunk Connect for Kafka waits to attempt resending after errors from a HEC endpoint." | `60` |
 | `splunk.hec.lb.poll.interval`  |  Specify this parameter(in seconds) to control the polling interval(increase to do less polling, decrease to do more frequent polling) |  `120` |
 | `splunk.hec.enable.compression` | Valid settings are true or false. Used for enable or disable gzip-compression. |`false`|
