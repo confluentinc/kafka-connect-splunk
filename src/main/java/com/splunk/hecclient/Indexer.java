@@ -17,7 +17,6 @@ package com.splunk.hecclient;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.splunk.kafka.connect.VersionUtils;
 import org.apache.http.Header;
 import org.apache.http.HttpEntity;
@@ -162,7 +161,7 @@ final class Indexer implements IndexerInf {
         String respPayload;
         HttpEntity entity = resp.getEntity();
         try {
-            respPayload = EntityUtils.toString(entity, "utf-8");
+            respPayload = entity == null ? "" : EntityUtils.toString(entity, "utf-8");
         } catch (Exception ex) {
             log.error("failed to process http response", ex);
             throw new HecException("failed to process http response", ex);
@@ -188,31 +187,50 @@ final class Indexer implements IndexerInf {
                 logBackPressure();
             }
 
-            log.error("failed to post events status={}", status);
-            JsonNode jsonNode;
-            try {
-                jsonNode = jsonMapper.readTree(respPayload);
-            } catch (Exception ex) {
-                log.error("failed to parse response payload", ex);
-                throw new HecException("failed to parse response payload", ex);
-            }
-            
-            String respText = (jsonNode.has("text")) ? jsonNode.get("text").asText() : null;
-
-            if (respText == "Invalid data format") {
-                ObjectNode objNode = jsonMapper.createObjectNode();
-                objNode.put("text", "Invalid data format");
-                objNode.put("code", 0); // Mark it as success
-                objNode.put("ackId", -1);
-                respPayload = objNode.toString();
-            } else {
-                throw new HecException(String.format("failed to post events resp=%s, status=%d", respPayload, status));
-            }
+            throw createHecException(status, respPayload, resp.getFirstHeader("Retry-After"));
         }
 
         clearBackPressure();
 
         return respPayload;
+    }
+
+    private static HecException createHecException(int status, String respPayload, Header retryAfter) {
+        // Not every error comes from HEC: a proxy or load balancer answers with HTML or an empty body.
+        JsonNode body = null;
+        try {
+            body = jsonMapper.readTree(respPayload);
+        } catch (IOException ex) {
+            log.debug("response payload is not json, status={}", status);
+        }
+
+        HecException error;
+        if (body != null && body.isObject()) {
+            error = new HecException(String.format("failed to post events resp=%s, status=%d", respPayload, status),
+                    status, intValue(body, "code"), intValue(body, "invalid-event-number"));
+        } else {
+            error = new HecException(String.format("failed to post events, response is not from HEC, status=%d", status),
+                    status, HecException.UNKNOWN, HecException.UNKNOWN);
+        }
+        log.error("failed to post events status={} code={}", status, error.getHecCode());
+        return error.setRetryAfterMs(parseRetryAfter(retryAfter));
+    }
+
+    private static int intValue(JsonNode body, String field) {
+        JsonNode value = body.get(field);
+        return value != null && value.isInt() ? value.intValue() : HecException.UNKNOWN;
+    }
+
+    // Only the "seconds" form is supported. A date is ignored and the normal backoff applies.
+    private static long parseRetryAfter(Header retryAfter) {
+        if (retryAfter == null || retryAfter.getValue() == null) {
+            return HecException.UNKNOWN;
+        }
+        try {
+            return Integer.parseInt(retryAfter.getValue().trim()) * 1000L;
+        } catch (NumberFormatException ex) {
+            return HecException.UNKNOWN;
+        }
     }
 
     private void logBackPressure() {

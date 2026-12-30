@@ -18,8 +18,10 @@ package com.splunk.kafka.connect;
 import com.splunk.hecclient.*;
 import org.apache.kafka.clients.consumer.OffsetAndMetadata;
 import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.header.Headers;
+import org.apache.kafka.connect.sink.ErrantRecordReporter;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTask;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -28,6 +30,12 @@ import org.apache.kafka.connect.header.Header;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.*;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -36,6 +44,12 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
     private static final Logger log = LoggerFactory.getLogger(SplunkSinkTask.class);
     private static long flushWindow = 30 * 1000; // 30 seconds
     private static final String HEADERTOKEN = "$$$";
+    private static final long RETRY_BACKOFF_INITIAL_MS = 1000;
+    private static final long SPLIT_POLL_MS = 1000;
+    private static final long CLOCK_START = System.nanoTime();
+    // Below the default max.poll.interval.ms (5 minutes), so that a stuck DLQ write fails the task
+    // instead of getting it removed from the consumer group.
+    private static final long DLQ_WRITE_TIMEOUT_MS = 2 * 60 * 1000;
 
     private HecInf hec;
     private KafkaRecordTracker tracker;
@@ -43,6 +57,10 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
     private List<SinkRecord> bufferedRecords;
     private long lastFlushed = System.currentTimeMillis();
     private long threadId = Thread.currentThread().getId();
+    private LongSupplier clock = () -> TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - CLOCK_START); // never goes back
+    private ErrantRecordReporter errantRecordReporter; // null when no DLQ is configured
+    // Parts of split batches that Splunk has not answered yet. Compared by identity.
+    private final Set<EventBatch> splitsInFlight = Collections.newSetFromMap(new IdentityHashMap<>());
 
     private static final String HOSTNAME;
     static {
@@ -61,14 +79,32 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
             hec = createHec();
         }
         tracker = new KafkaRecordTracker();
+        errantRecordReporter = connectorConfig.dlqEnabled ? getErrantRecordReporter() : null;
         bufferedRecords = new ArrayList<>();
         if(connectorConfig.flushWindow > 0) {
             flushWindow = connectorConfig.flushWindow * 1000; // Flush window set to user configured value (Multiply by 1000 as all the calculations are done in milliseconds)
         }
     }
 
+    private ErrantRecordReporter getErrantRecordReporter() {
+        try {
+            return context == null ? null : context.errantRecordReporter();
+        } catch (NoSuchMethodError | NoClassDefFoundError e) {
+            log.warn("This Connect version does not let connectors write to the DLQ. The task will fail on bad records.");
+            return null;
+        }
+    }
+
     @Override
     public void put(Collection<SinkRecord> records) {
+        try {
+            handleRecords(records);
+        } finally {
+            requestNextPut();
+        }
+    }
+
+    private void handleRecords(Collection<SinkRecord> records) {
         long startTime = System.currentTimeMillis();
         log.debug("tid={} received {} records with total {} outstanding events tracked", threadId, records.size(), tracker.totalEvents());
 
@@ -120,31 +156,182 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
         return tracker;
     }
 
+    // for testing hook
+    void setClock(final LongSupplier clock) {
+        this.clock = clock;
+    }
+
     private void handleFailedBatches() {
-        Collection<EventBatch> failed = tracker.getAndRemoveFailedRecords();
-        if (failed.isEmpty()) {
-            return;
+        Collection<EventBatch> due = tracker.getAndRemoveFailedRecords(clock.getAsLong());
+        due.forEach(splitsInFlight::remove); // not removeAll(), which may use EventBatch.equals()
+        due.removeIf(EventBatch::isEmpty); // all its partitions were closed
+
+        // Check all batches first, so that nothing more is sent when the task has to fail.
+        for (final EventBatch batch: due) {
+            failTaskIfUnrecoverable(batch);
         }
 
-        log.debug("handling {} failed batches", failed.size());
-        long failedEvents = 0;
-        // if there are failed ones, first deal with them
-        for (final EventBatch batch: failed) {
-            failedEvents += batch.size();
-            if (connectorConfig.maxRetries > 0 && batch.getFailureCount() > connectorConfig.maxRetries) {
-                log.error("dropping EventBatch {} with {} events after reaching maximum retries {}",
-                           batch.getUUID(), batch.size(), connectorConfig.maxRetries);
-                continue;
+        Map<EventBatch, Future<Void>> dlqWrites = new IdentityHashMap<>();
+        for (final EventBatch batch: due) {
+            if (HecErrorType.of(batch.getFailure()) == HecErrorType.TEMPORARY) {
+                log.warn("attempting to resend batch {} with {} events, this is attempt {} out of {} for this batch ",
+                          batch.getUUID(), batch.size(), batch.getFailureCount(), connectorConfig.maxRetries);
+                send(batch);
+            } else if (batch.size() > 1) {
+                splitAndSend(batch);
+            } else {
+                dlqWrites.put(batch, sendToDlq(batch));
             }
-            log.warn("attempting to resend batch {} with {} events, this is attempt {} out of {} for this batch ",
-                      batch.getUUID(), batch.size(), batch.getFailureCount(), connectorConfig.maxRetries);
-            send(batch);
+        }
+        awaitDlqWrites(dlqWrites);
+
+        if (!due.isEmpty()) {
+            log.info("handled {} failed batches", due.size());
         }
 
-        log.info("handled {} failed batches with {} events", failed.size(), failedEvents);
+        // Batches that failed again just now or are still waiting for their next attempt.
+        long failedEvents = 0;
+        for (final EventBatch batch: tracker.getFailedBatches()) {
+            failedEvents += batch.size();
+        }
         if (failedEvents * 10 > connectorConfig.maxOutstandingEvents) {
             String msg = String.format("failed events have reached 10 %% of max outstanding events %d, pausing the pull of events for a while", connectorConfig.maxOutstandingEvents);
             throw new RetriableException(new HecException(msg));
+        }
+    }
+
+    /**
+     * Fails the task when the batch can neither be retried nor sent to the DLQ. Its offsets are not
+     * committed, so the records are read again after a restart.
+     */
+    private void failTaskIfUnrecoverable(final EventBatch batch) {
+        String reason;
+        switch (HecErrorType.of(batch.getFailure())) {
+            case TEMPORARY:
+                if (connectorConfig.maxRetries <= 0 || batch.getFailureCount() <= connectorConfig.maxRetries) {
+                    return;
+                }
+                reason = String.format("Splunk is still not accepting data after %d retries (%s)",
+                        connectorConfig.maxRetries, SplunkSinkConnectorConfig.MAX_RETRIES_CONF);
+                break;
+            case CONFIGURATION:
+                reason = "Splunk rejected the token, index or URL. Fix the configuration and restart the task";
+                break;
+            case TOO_LARGE:
+                if (batch.size() > 1) {
+                    return; // the records may be fine in smaller requests
+                }
+                // fall through
+            default:
+                if (errantRecordReporter != null) {
+                    return;
+                }
+                reason = String.format("Splunk rejected a bad record and no DLQ is configured (%s=all and %s)",
+                        SplunkSinkConnectorConfig.ERRORS_TOLERANCE_CONF, SplunkSinkConnectorConfig.DLQ_TOPIC_CONF);
+        }
+        List<Event> records = batch.getRejectedEvent() == null
+                ? batch.getEvents() : Collections.singletonList(batch.getRejectedEvent());
+        throw new ConnectException(String.format("%s. Records: %s", reason, describeOffsets(records)), batch.getFailure());
+    }
+
+    private void splitAndSend(final EventBatch batch) {
+        List<EventBatch> parts = batch.split();
+        log.warn("splitting rejected batch {} with {} events into {} batches to find the bad record",
+                  batch.getUUID(), batch.size(), parts.size());
+        tracker.replaceEventBatch(batch, parts);
+        splitsInFlight.addAll(parts);
+        for (final EventBatch part: parts) {
+            send(part);
+        }
+    }
+
+    private Future<Void> sendToDlq(final EventBatch batch) {
+        log.warn("sending record {} to the DLQ, because Splunk rejected it: {}",
+                  describeOffsets(batch.getEvents()), batch.getFailure().getMessage());
+        return errantRecordReporter.report((SinkRecord) batch.getEvents().get(0).getTied(), batch.getFailure());
+    }
+
+    // Offsets may only move past a bad record once it is safely in the DLQ.
+    private void awaitDlqWrites(final Map<EventBatch, Future<Void>> dlqWrites) {
+        if (dlqWrites.isEmpty()) {
+            return;
+        }
+
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DLQ_WRITE_TIMEOUT_MS);
+        for (final Map.Entry<EventBatch, Future<Void>> write: dlqWrites.entrySet()) {
+            Exception error;
+            try {
+                write.getValue().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+                write.getKey().commit();
+                continue;
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                error = ex;
+            } catch (ExecutionException | TimeoutException ex) {
+                error = ex;
+            }
+            throw new ConnectException("Failed to write record " + describeOffsets(write.getKey().getEvents()) + " to the DLQ", error);
+        }
+        tracker.removeAckedEventBatches(new ArrayList<>(dlqWrites.keySet()));
+    }
+
+    private static String describeOffsets(final List<Event> events) {
+        Map<String, LongSummaryStatistics> offsets = new TreeMap<>();
+        for (final Event event: events) {
+            if (event.getTied() instanceof SinkRecord) {
+                SinkRecord record = (SinkRecord) event.getTied();
+                offsets.computeIfAbsent(record.topic() + "-" + record.kafkaPartition(), k -> new LongSummaryStatistics())
+                        .accept(record.kafkaOffset());
+            }
+        }
+        StringJoiner description = new StringJoiner(", ");
+        offsets.forEach((tp, range) -> description.add(range.getMin() == range.getMax()
+                ? tp + " offset " + range.getMin()
+                : tp + " offsets " + range.getMin() + " to " + range.getMax()));
+        return description.toString();
+    }
+
+    /** Sets when the batch is handled again. Only temporary errors have to wait. */
+    private void scheduleRetry(final EventBatch batch) {
+        if (HecErrorType.of(batch.getFailure()) != HecErrorType.TEMPORARY || connectorConfig.retryBackoffMaxMs == 0) {
+            batch.setNextRetryTime(0);
+            return;
+        }
+
+        int doublings = Math.min(Math.max(batch.getFailureCount() - 1, 0), 20);
+        long backoff = Math.min(RETRY_BACKOFF_INITIAL_MS << doublings, connectorConfig.retryBackoffMaxMs);
+        // Take off up to 20 % so that batches that failed together do not all come back together.
+        backoff -= (long) (backoff * 0.2 * ThreadLocalRandom.current().nextDouble());
+        if (batch.getFailure() instanceof HecException) {
+            long retryAfter = ((HecException) batch.getFailure()).getRetryAfterMs();
+            backoff = Math.max(backoff, Math.min(retryAfter, SplunkSinkConnectorConfig.RETRY_BACKOFF_MAX_MS_LIMIT));
+        }
+        batch.setNextRetryTime(clock.getAsLong() + backoff);
+    }
+
+    /**
+     * Without new records, Connect calls put() only when offsets are due to be committed. Ask for an earlier
+     * call when a batch has to be retried or split before that.
+     */
+    private void requestNextPut() {
+        if (context == null) {
+            return;
+        }
+
+        long now = clock.getAsLong();
+        long wait = Long.MAX_VALUE;
+        for (final EventBatch batch: tracker.getFailedBatches()) {
+            if (connectorConfig.retryBackoffMaxMs > 0 || HecErrorType.of(batch.getFailure()) != HecErrorType.TEMPORARY) {
+                wait = Math.min(wait, Math.max(1, batch.getNextRetryTime() - now));
+            }
+        }
+        // With ACKs or several threads, a part can be rejected after put() has returned.
+        splitsInFlight.removeIf(EventBatch::isCommitted);
+        if (!splitsInFlight.isEmpty()) {
+            wait = Math.min(wait, SPLIT_POLL_MS);
+        }
+        if (wait != Long.MAX_VALUE) {
+            context.timeout(wait);
         }
     }
 
@@ -161,15 +348,17 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
         } else if (connectorConfig.hasMetaDataConfigured()) {
             // when setup metadata - index, source, sourcetype, we need partition records for /raw
             Map<TopicPartition, Collection<SinkRecord>> partitionedRecords = partitionRecords(records);
+            List<EventBatch> batches = new ArrayList<>();
             for (Map.Entry<TopicPartition, Collection<SinkRecord>> entry: partitionedRecords.entrySet()) {
                 EventBatch batch = createRawEventBatch(entry.getKey());
                 batch.setEnableCompression(connectorConfig.enableCompression);
-                sendEvents(entry.getValue(), batch);
+                batches.addAll(createBatches(entry.getValue(), batch));
             }
+            trackAndSend(batches);
         } else {
             EventBatch batch = createRawEventBatch(null);
             batch.setEnableCompression(connectorConfig.enableCompression);
-            sendEvents(records, batch);
+            trackAndSend(createBatches(records, batch));
         }
     }
 
@@ -186,6 +375,7 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
             recordList.add(record);
         }
 
+        List<EventBatch> batches = new ArrayList<>();
         Iterator<Map.Entry<String, ArrayList<SinkRecord>>> itr = recordsWithSameHeaders.entrySet().iterator();
         while(itr.hasNext()) {
             Map.Entry<String, ArrayList<SinkRecord>> set = itr.next();
@@ -194,8 +384,9 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
 
             EventBatch batch = createRawHeaderEventBatch(splunkSinkRecordKey);
             batch.setEnableCompression(connectorConfig.enableCompression);
-            sendEvents(recordArrayList, batch);
+            batches.addAll(createBatches(recordArrayList, batch));
         }
+        trackAndSend(batches);
         log.debug("{} records have been bucketed in to {} batches", records.size(), recordsWithSameHeaders.size());
     }
 
@@ -262,10 +453,24 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
     private void handleEvent(final Collection<SinkRecord> records) {
         EventBatch batch = new JsonEventBatch();
         batch.setEnableCompression(connectorConfig.enableCompression);
-        sendEvents(records, batch);
+        trackAndSend(createBatches(records, batch));
     }
 
-    private void sendEvents(final Collection<SinkRecord> records, EventBatch batch) {
+    /**
+     * Tracks every batch before sending the first one. Batches can hold interleaved offsets, for example when
+     * records are grouped by header. Otherwise an offset could be committed while a lower one is not tracked yet.
+     */
+    private void trackAndSend(final List<EventBatch> batches) {
+        for (final EventBatch batch: batches) {
+            tracker.addEventBatch(batch);
+        }
+        for (final EventBatch batch: batches) {
+            send(batch);
+        }
+    }
+
+    private List<EventBatch> createBatches(final Collection<SinkRecord> records, EventBatch batch) {
+        List<EventBatch> batches = new ArrayList<>();
         for (final SinkRecord record: records) {
             Event event;
             try {
@@ -281,12 +486,13 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
                 log.error("ignore malformed event for topicPartitionOffset=({}, {}, {}), exception: {}",
                         record.topic(), record.kafkaPartition(), record.kafkaOffset(), ex.getClass().getName());
                 event = createHecEventFromMalformed(record);
+                event.setTied(record); // track the offset of the real record
             }
 
             batch.add(event);
             if (batch.size() >= connectorConfig.maxBatchSize) {
-                send(batch);
-                // start a new batch after send
+                batches.add(batch);
+                // start a new batch
                 batch = batch.createFromThis();
                 batch.setEnableCompression(connectorConfig.enableCompression);
             }
@@ -294,8 +500,9 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
 
         // Last batch
         if (!batch.isEmpty()) {
-            send(batch);
+            batches.add(batch);
         }
+        return batches;
     }
 
     private void send(final EventBatch batch) {
@@ -381,6 +588,11 @@ public final class SplunkSinkTask extends SinkTask implements PollerCallback {
     public void onEventFailure(final List<EventBatch> batches, Exception ex) {
         log.info("add {} failed batches", batches.size());
         for (EventBatch batch: batches) {
+            batch.setFailure(ex);
+            if (ex instanceof HecBackPressureException) {
+                batch.discountFailure(); // nothing was sent, so this does not use up a retry
+            }
+            scheduleRetry(batch);
             tracker.addFailedEventBatch(batch);
         }
     }
